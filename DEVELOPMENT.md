@@ -531,6 +531,35 @@ GET /api/logbook/?search=motion
 
 ---
 
+### Read-only ZHA diagnostics
+
+All three GET endpoints require the normal agent bearer token and a registered
+ZHA `entity_id`. The agent resolves the entity to a device and a single IEEE
+address. A Home Assistant account with admin access is required for cluster
+operations. No Zigbee commands, attribute writes, scans or automatic retries
+are exposed by these routes.
+
+| Endpoint | Parameters in addition to `entity_id` | Result |
+| --- | --- | --- |
+| `/api/zha/device` | Optional `include_clusters=true` | HA registry firmware and ZHA snapshot with last seen, LQI, RSSI, quirk, neighbors and routes where available |
+| `/api/zha/attribute` | Required `cluster_id` and `attribute`, optional `endpoint_id` (default 1), `cluster_type` (default `in`, also accepts `out`) and `manufacturer` | A single fresh attribute read with raw text, an integer interpretation when possible and a UTC timestamp |
+| `/api/zha/verify_setpoint` | Required `expected_c` in Celsius, optional `endpoint_id` (default 1) | The thermostat's occupied heating setpoint in °C and an exact `matches` comparison |
+
+Cluster, attribute and manufacturer IDs accept decimal or `0x` notation.
+Use the endpoints and directions returned by discovery for multi-endpoint
+devices. The setpoint check reads the Thermostat server cluster `0x0201`,
+attribute `0x0012`, in hundredths of a degree. A match only establishes the
+value at read time. The same value may have been present before a command.
+
+The device snapshot can be stale. Battery-powered devices may expose no
+routes. A null metric indicates missing data. The two active reads use
+[Home Assistant's ZHA WebSocket read](https://github.com/home-assistant/core/blob/dev/homeassistant/components/zha/websocket_api.py)
+with a 50-second WebSocket timeout. Allow time for a sleeping device.
+On a successful read, a different setpoint is returned with HTTP 200 and
+`matches: false`. An empty or unusable response returns 502, unavailable
+ZHA returns 503 and a timeout returns 504. These errors leave the result
+unknown. Do not infer that a switch is off or retry a write on this basis.
+
 ## 🔐 Authentication
 
 All API endpoints (except `/api/health`) require authentication.

@@ -1,6 +1,6 @@
 # HA Vibecode Agent
 
-[![Version](https://img.shields.io/badge/version-2.10.51-blue.svg)](https://github.com/Coolver/home-assistant-vibecode-agent)
+[![Version](https://img.shields.io/badge/version-2.10.52-blue.svg)](https://github.com/Coolver/home-assistant-vibecode-agent)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP Package](https://img.shields.io/npm/v/@coolver/home-assistant-mcp?label=MCP%20Package)](https://www.npmjs.com/package/@coolver/home-assistant-mcp)
 [![Landing Page](https://img.shields.io/badge/Landing%20Page-coolver.github.io-blueviolet)](https://coolver.github.io/home-assistant-vibecode-agent/)
@@ -30,11 +30,11 @@ https://github.com/user-attachments/assets/0df48019-06c0-48dd-82ad-c7fe0734ddb3
 **Full YouTube Demo:**
 - [How to control Home Assistant from Cursor](https://youtu.be/xocbWonWdoc)
 
-## What's new in 2.10.51
+## What's new in 2.10.52
 
-Thank you to [@pit3k](https://github.com/pit3k) ([#60](https://github.com/Coolver/home-assistant-vibecode-agent/pull/60)). Pair it with MCP client **3.2.32**. No MCP package bump.
+Pair with MCP client **3.2.33**.
 
-`ignore_dirs` keeps chosen directories out of the shadow git. A comma-separated list such as `custom_components, tts, esphome/.esphome` is enough. An empty value leaves the sync as it is. The next sync drops those copies from `/config/ha_vibecode_git` and does not walk the excluded trees. Files in `/config` stay put.
+You can now ask which firmware ZHA has on file, when a Zigbee device last checked in, and what temperature a radiator valve actually reports. The assistant can read an attribute directly from the device without changing it. If the device does not answer, the tool reports that separately from a temperature mismatch.
 
 The longer note is in the changelog. That is the text Home Assistant shows as the add-on update info.
 

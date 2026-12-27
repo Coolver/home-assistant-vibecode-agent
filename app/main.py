@@ -12,6 +12,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse, HTMLResponse
 
 from app.api import files, entities, helpers, automations, scripts, system, backup, logs, logbook, ai_instructions, hacs, addons, lovelace, themes, registries, history, blueprints, calendar, zones, snapshot, config_entries
+from app.api import zha
 from app.utils.logger import setup_logger
 from app.ingress_panel import generate_ingress_html
 from app.services import ha_websocket
@@ -25,7 +26,7 @@ LOG_LEVEL = os.getenv('LOG_LEVEL', 'info').upper()
 logger = setup_logger('ha_cursor_agent', LOG_LEVEL)
 
 # Agent version
-AGENT_VERSION = "2.10.51"
+AGENT_VERSION = "2.10.52"
 
 # FastAPI app
 app = FastAPI(
@@ -244,6 +245,7 @@ app.include_router(addons.router, prefix="/api/addons", tags=["Add-ons"])
 app.include_router(lovelace.router, prefix="/api/lovelace", tags=["Lovelace"], dependencies=[Depends(verify_token)])
 app.include_router(themes.router, prefix="/api/themes", tags=["Themes"], dependencies=[Depends(verify_token)])
 app.include_router(registries.router, prefix="/api/registries", tags=["Registries"], dependencies=[Depends(verify_token)])
+app.include_router(zha.router, prefix="/api/zha", tags=["ZHA"], dependencies=[Depends(verify_token)])
 app.include_router(config_entries.router, prefix="/api/config_entries", tags=["Config entries"], dependencies=[Depends(verify_token)])
 app.include_router(history.router, prefix="/api/history", tags=["History"], dependencies=[Depends(verify_token)])
 app.include_router(blueprints.router, prefix="/api/blueprints", tags=["Blueprints"], dependencies=[Depends(verify_token)])

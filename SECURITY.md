@@ -12,7 +12,7 @@
 If you discover a security vulnerability, please report it responsibly:
 
 1. **Do NOT** open a public GitHub issue for security vulnerabilities
-2. Email: [Open a private security advisory](https://github.com/Coolver/home-assistant-vibecode-agent/security/advisories/new)
+2. [Report the vulnerability privately on GitHub](https://github.com/Coolver/home-assistant-vibecode-agent/security/advisories/new)
 3. Include:
    - Description of the vulnerability
    - Steps to reproduce
@@ -49,5 +49,5 @@ We will acknowledge receipt within 48 hours and provide a timeline for a fix.
 - Service calls can affect physical devices — always review AI actions before confirming
 - The MCP package runs with `npx` which downloads from npm — pin the version for production use:
   ```
-  npx -y @coolver/home-assistant-mcp@3.2.32
+  npx -y @coolver/home-assistant-mcp@3.2.33
   ```

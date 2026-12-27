@@ -745,6 +745,30 @@ class HAWebSocketClient:
         logger.info(f"{action} {len(entity_ids)} entities to {assistants}")
         return result
 
+    # ZHA metadata comes from Home Assistant. Only the attribute read requests
+    # a value over the air. Never retry it automatically on a sleeping device.
+    async def get_zha_device(self, ieee: str) -> dict:
+        return await self._send_message({"type": "zha/device", "ieee": ieee})
+
+    async def get_zha_clusters(self, ieee: str) -> list:
+        return await self._send_message({"type": "zha/devices/clusters", "ieee": ieee})
+
+    async def read_zha_attribute(
+        self, ieee: str, endpoint_id: int, cluster_id: int, cluster_type: str,
+        attribute: int, manufacturer: Optional[int] = None,
+    ) -> Any:
+        message = {
+            "type": "zha/devices/clusters/attributes/value",
+            "ieee": ieee,
+            "endpoint_id": endpoint_id,
+            "cluster_id": cluster_id,
+            "cluster_type": cluster_type,
+            "attribute": attribute,
+        }
+        if manufacturer is not None:
+            message["manufacturer"] = manufacturer
+        return await self._send_message(message, timeout=50.0)
+
     # ==================== Device Registry ====================
     
     async def get_device_registry_list(self) -> list:

@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.10.52] - 2026-12-27
+
+**Pair with MCP client 3.2.33.**
+
+### Did the radiator valve get the new temperature?
+
+Home Assistant can show a target temperature even when the valve has stopped answering. You can now ask the assistant to read the heating setpoint directly from a ZHA thermostat and compare it with the value you expected. A different temperature gives you both values. A timeout leaves the result unknown.
+
+### See what ZHA knows about a device
+
+The assistant can look up the firmware in the device registry, the last contact, signal readings, and any neighbors or routes ZHA already knows about. It can also list the device's clusters and read a single attribute, including a manufacturer-specific setting with no switch in Home Assistant.
+
+All three tools are read-only. Cluster access requires Home Assistant admin privileges. The agent sends each read once, so a sleeping battery device does not get a stream of retries.
+
 ## [2.10.51] - 2026-11-22
 
 **Pair with MCP client 3.2.32.** No MCP package bump.
