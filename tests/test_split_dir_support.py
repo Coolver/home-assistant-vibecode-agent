@@ -95,7 +95,7 @@ def mock_file_manager(config_dir):
             raise FileNotFoundError(path)
         return full_path.read_text(encoding="utf-8")
 
-    async def write_file(path, content, create_backup=False):
+    async def write_file(path, content, create_backup=False, expected_revision=None):
         full_path = config_dir / path
         full_path.write_text(content, encoding="utf-8")
 

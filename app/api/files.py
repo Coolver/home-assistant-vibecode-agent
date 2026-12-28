@@ -5,9 +5,8 @@ import logging
 import os
 import yaml
 
-from app.models.schemas import FileContent, FileAppend, Response
-from app.services.file_manager import SensitivePathError, file_manager
-from app.services.git_manager import git_manager
+from app.models.schemas import FileContent, ConditionalFileContent, FileAppend, Response
+from app.services.file_manager import FileConflictError, SensitivePathError, file_manager, revision
 from app.utils.pagination import paginate_items
 
 router = APIRouter()
@@ -17,6 +16,8 @@ logger = logging.getLogger('ha_cursor_agent')
 def _raise_file_error(exc: Exception, action: str) -> None:
     if isinstance(exc, HTTPException):
         raise exc
+    if isinstance(exc, FileConflictError):
+        raise HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, SensitivePathError):
         raise HTTPException(status_code=403, detail=str(exc))
     logger.error(f"{action}: {exc}")
@@ -184,10 +185,16 @@ async def read_file(path: str = Query(..., description="File path relative to /c
             "success": True,
             "path": path,
             "content": content,
+            "revision": revision(content),
             "size": len(content)
         }
     except Exception as e:
         _raise_file_error(e, "Failed to read file")
+
+@router.post("/write_if_current", response_model=Response)
+async def write_if_current(file_data: ConditionalFileContent):
+    return await write_file(file_data)
+
 
 @router.post("/write", response_model=Response)
 async def write_file(file_data: FileContent):
@@ -220,7 +227,8 @@ async def write_file(file_data: FileContent):
             file_data.path,
             file_data.content,
             file_data.create_backup,
-            file_data.commit_message
+            file_data.commit_message,
+            expected_revision=file_data.expected_revision,
         )
         
         # Commit is already done in file_manager.write_file() if git_versioning_auto is enabled
@@ -254,28 +262,15 @@ async def append_to_file(file_data: FileAppend):
     ```
     """
     try:
-        # For YAML, validate the combined content (existing + appended) before writing
-        if _is_yaml_path(file_data.path):
-            try:
-                existing = await file_manager.read_file(file_data.path, suppress_not_found_logging=True)
-            except FileNotFoundError:
-                existing = ""
-            new_content = (existing + "\n" + file_data.content) if existing else file_data.content
-            _validate_yaml_syntax(file_data.path, new_content)
-            _validate_automations_structure(file_data.path, new_content)
+        def validate(path, combined):
+            _validate_yaml_syntax(path, combined)
+            _validate_automations_structure(path, combined)
 
-        result = await file_manager.append_file(file_data.path, file_data.content, file_data.commit_message)
-        
-        # Auto-commit (use custom message if provided, otherwise default)
-        if git_manager.git_versioning_auto:
-            commit_msg = file_data.commit_message or f"Append to file: {file_data.path}"
-            commit = await git_manager.commit_changes(
-                commit_msg,
-                skip_if_processing=False
-            )
-            if commit:
-                result['git_commit'] = commit
-        
+        result = await file_manager.append_file(
+            file_data.path, file_data.content, file_data.commit_message,
+            validate=validate, expected_revision=file_data.expected_revision,
+        )
+
         logger.info(f"Content appended to: {file_data.path}. Remember to reload components if needed!")
         
         return Response(success=True, message=f"Content appended to: {file_data.path}", data=result)

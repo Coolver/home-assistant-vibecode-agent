@@ -62,3 +62,21 @@ def test_no_cors_preflight_for_foreign_origins():
         },
     )
     assert "access-control-allow-origin" not in response.headers
+
+
+@pytest.mark.parametrize("path", ["/", "/old"])
+@pytest.mark.parametrize("mode", ["standalone", "dev"])
+def test_no_key_on_direct_setup_pages(monkeypatch, path, mode):
+    monkeypatch.setattr(main, "RUNTIME_MODE", mode)
+    response = client_from(LAN_IP).get(path)
+    assert main.API_KEY not in response.text
+    assert ".ha_cursor_agent_key" in response.text
+
+
+def test_key_storage_permissions(monkeypatch, tmp_path):
+    path = tmp_path / ".ha_cursor_agent_key"
+    monkeypatch.setattr(main, "API_KEY_FILE", path)
+    main.save_api_key("first")
+    main.save_api_key("second")
+    assert path.read_text() == "second"
+    assert path.stat().st_mode & 0o777 == 0o600

@@ -29,6 +29,7 @@ def manager(tmp_path, monkeypatch):
 
 def test_credential_files_are_blocked(manager):
     blocked = [
+        ".ha_cursor_agent_key",
         "secrets.yaml",
         ".storage/core.config_entries",
         ".storage/auth",
@@ -78,3 +79,12 @@ def test_read_api_returns_403_without_the_secret(monkeypatch):
     assert response.status_code == 403
     assert "do-not-leak" not in response.text
     assert "allow_sensitive_files" in response.text
+
+
+def test_key_never_synced_even_with_sensitive_files_enabled(monkeypatch):
+    from app.services.git_manager import git_manager
+    from app.services.file_manager import is_sensitive_relative_path
+    monkeypatch.setenv("ALLOW_SENSITIVE_FILES", "true")
+    for name in [".ha_cursor_agent_key", ".ha_cursor_agent_key.tmp"]:
+        assert is_sensitive_relative_path(name)
+        assert not git_manager._should_include_path(name, is_dir=False)

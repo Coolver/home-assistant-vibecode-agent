@@ -26,7 +26,7 @@ LOG_LEVEL = os.getenv('LOG_LEVEL', 'info').upper()
 logger = setup_logger('ha_cursor_agent', LOG_LEVEL)
 
 # Agent version
-AGENT_VERSION = "2.10.52"
+AGENT_VERSION = "2.11.0"
 
 # FastAPI app
 app = FastAPI(
@@ -110,11 +110,17 @@ API_KEY_FILE = Path(f'{CONFIG_PATH}/.ha_cursor_agent_key')
 API_KEY = None
 
 
-def mask_api_key(key: str) -> str:
-    """Mask API key for safe logging"""
-    if len(key) > 16:
-        return f"{key[:8]}...{key[-8:]}"
-    return "***"
+def save_api_key(key: str):
+    """Replace the file atomically without inheriting permissive file modes."""
+    import tempfile
+    out = tempfile.NamedTemporaryFile(mode="w", dir=API_KEY_FILE.parent,
+                                      prefix=".ha_cursor_agent_key.", delete=False)
+    try:
+        with out:
+            out.write(key)
+        os.replace(out.name, API_KEY_FILE)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
 
 
 def get_or_generate_api_key():
@@ -134,30 +140,22 @@ def get_or_generate_api_key():
     # 2. Check file
     if API_KEY_FILE.exists():
         api_key = API_KEY_FILE.read_text().strip()
-        logger.info("✅ Using existing API key from file")
-        return api_key
+        if api_key:
+            logger.info("Using existing API key from file")
+            return api_key
     
     # 3. Generate new
     api_key = secrets.token_urlsafe(32)  # 256 bits of entropy
     
     try:
-        API_KEY_FILE.write_text(api_key)
+        save_api_key(api_key)
         logger.info(f"💾 API key saved to {API_KEY_FILE}")
     except Exception as e:
+        if RUNTIME_MODE == "standalone":
+            raise RuntimeError("Cannot persist agent key. Check CONFIG_PATH or set API_KEY.") from e
         logger.warning(f"Failed to save API key to file: {e}")
     
-    # Log masked key for security
-    masked = mask_api_key(api_key)
-    logger.info("=" * 70)
-    logger.info("NEW API KEY GENERATED")
-    logger.info("=" * 70)
-    logger.info(f"API Key (masked): {masked}")
-    logger.info("")
-    logger.info("To view the full API key:")
-    logger.info("  - Open the Web UI at http://<host>:8099/")
-    logger.info("  - Or read from: /config/.ha_cursor_agent_key")
-    logger.info("=" * 70)
-    
+    logger.info("New API key generated. Retrieve it via HA Ingress or the configured key file.")
     return api_key
 
 
@@ -260,7 +258,10 @@ async def ingress_panel(request: Request):
     """Ingress panel - shows ready-to-use JSON config"""
     if not is_panel_request_allowed(request):
         return HTMLResponse(INGRESS_ONLY_HTML, status_code=403)
-    return generate_ingress_html(API_KEY, AGENT_VERSION)
+    if RUNTIME_MODE != "supervisor":
+        return HTMLResponse("<h1>HA Vibecode Agent</h1><p>Read .ha_cursor_agent_key "
+                            "from the configuration directory on the host.</p>")
+    return HTMLResponse(generate_ingress_html(API_KEY, AGENT_VERSION), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/regenerate-key", dependencies=[Depends(verify_token)])
@@ -275,19 +276,16 @@ async def regenerate_api_key():
       it passes the current key in the Authorization header.
     """
     global API_KEY
-    
+    if API_KEY_FROM_CONFIG:
+        raise HTTPException(409, "Rotate the configured API_KEY in the environment.")
     try:
-        import secrets
-        from pathlib import Path
-        
         logger.info("API key regeneration requested via ingress panel")
         
         # Generate new key
         new_key = secrets.token_urlsafe(32)
         
         # Save to file
-        key_file = Path('/config/.ha_cursor_agent_key')
-        key_file.write_text(new_key)
+        save_api_key(new_key)
         
         # Update global variable
         API_KEY = new_key
@@ -295,7 +293,7 @@ async def regenerate_api_key():
         # Also update in set_api_key function
         set_api_key(new_key)
         
-        logger.warning(f"🔄 API Key regenerated: {new_key[:8]}...{new_key[-8:]}")
+        logger.warning("API key regenerated")
         
         return {
             "success": True,
@@ -314,6 +312,9 @@ async def old_ingress_panel(request: Request):
     if not is_panel_request_allowed(request):
         return HTMLResponse(INGRESS_ONLY_HTML, status_code=403)
     
+    if RUNTIME_MODE != "supervisor":
+        return await ingress_panel(request)
+
     # Mask API key for display (show first 8 and last 8 chars)
     masked_key = f"{API_KEY[:8]}...{API_KEY[-8:]}" if len(API_KEY) > 16 else API_KEY
     
@@ -656,7 +657,7 @@ async def old_ingress_panel(request: Request):
     </html>
     """
     
-    return html_content
+    return HTMLResponse(html_content, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/health")
@@ -678,7 +679,7 @@ async def global_exception_handler(request, exc):
     logger.error(f"Unhandled exception: {exc}", exc_info=True)
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {str(exc)}"}
+        content={"detail": "Internal server error"}
     )
 
 

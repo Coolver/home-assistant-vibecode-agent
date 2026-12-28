@@ -260,15 +260,11 @@ class HAWebSocketClient:
             return result
             
         except asyncio.TimeoutError:
-            # Clean up on timeout
-            self.pending_requests.pop(msg_id, None)
             raise Exception(f"WebSocket request timeout after {timeout}s")
-        
-        except Exception as e:
-            # Clean up on error
+        finally:
+            # Cancellation also needs cleanup, even if HA never responds.
             self.pending_requests.pop(msg_id, None)
-            raise
-    
+
     async def call_service(
         self,
         domain: str,

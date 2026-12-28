@@ -71,7 +71,7 @@ async def get_snapshot(
 
         tasks: Dict[str, asyncio.Task] = {}
 
-        if "states" in requested:
+        if requested & {"states", "automations"}:
             tasks["states"] = asyncio.create_task(ha_client.get_states())
         if "areas" in requested and ws_client:
             tasks["areas"] = asyncio.create_task(ws_client.get_area_registry_list())
@@ -94,6 +94,8 @@ async def get_snapshot(
                 logger.error(f"Snapshot: failed to fetch {key}: {e}")
                 results[key] = None
 
+        if need_area_filter and any(results.get(k) is None for k in ("devices", "_entity_registry")):
+            raise HTTPException(503, "Cannot apply area filter without both registries.")
         snapshot: Dict[str, object] = {}
 
         if "states" in requested:
@@ -120,7 +122,7 @@ async def get_snapshot(
                     device_entity_ids = {
                         e.get("entity_id")
                         for e in entity_registry
-                        if e.get("device_id") in area_device_ids
+                        if not e.get("area_id") and e.get("device_id") in area_device_ids
                     }
                     area_entity_ids |= device_entity_ids
                 states = [s for s in states if s.get("entity_id") in area_entity_ids]
@@ -186,12 +188,7 @@ async def get_snapshot(
                 snapshot["config_entries"] = {"count": 0, "entries": []}
 
         if "automations" in requested:
-            all_states = results.get("states")
-            if all_states is None:
-                try:
-                    all_states = await ha_client.get_states()
-                except Exception:
-                    all_states = []
+            all_states = results.get("states") or []
             automations = [
                 {
                     "entity_id": s.get("entity_id"),

@@ -39,8 +39,7 @@ class HomeAssistantClient(AutomationMixin, ScriptMixin):
         
         # Debug logging
         token_source = "provided" if token else ("HA_TOKEN" if os.getenv('HA_TOKEN') else ("SUPERVISOR_TOKEN" if os.getenv('SUPERVISOR_TOKEN') else "none"))
-        token_preview = f"{self.token[:8]}..." if self.token else "EMPTY"
-        logger.info(f"HAClient initialized - URL: {self.url}, Token source: {token_source}, Token: {token_preview}")
+        logger.info(f"HAClient initialized - URL: {self.url}, Token source: {token_source}")
     
     def set_token(self, token: str):
         """Update token for requests"""
@@ -89,7 +88,9 @@ class HomeAssistantClient(AutomationMixin, ScriptMixin):
         logger.info(f"HA API Request: {method} {url}, Data: {log_data}, Params: {params}, Timeout: {timeout_seconds}s")
         
         last_error: Optional[Exception] = None
-        for attempt in range(self._MAX_RETRIES):
+        # A gateway timeout does not mean HA failed to execute the service.
+        attempts = 1 if method == "POST" and endpoint.startswith("services/") else self._MAX_RETRIES
+        for attempt in range(attempts):
             try:
                 session = await self._get_session()
                 async with session.request(
@@ -100,7 +101,7 @@ class HomeAssistantClient(AutomationMixin, ScriptMixin):
                     params=params,
                     timeout=aiohttp.ClientTimeout(total=timeout_seconds)
                 ) as response:
-                    if response.status in self._RETRYABLE_STATUSES and attempt < self._MAX_RETRIES - 1:
+                    if response.status in self._RETRYABLE_STATUSES and attempt < attempts - 1:
                         text = await response.text()
                         logger.warning(f"HA API transient error {response.status}, retrying ({attempt + 1}/{self._MAX_RETRIES})...")
                         await asyncio.sleep(self._RETRY_BACKOFF[attempt])
@@ -120,11 +121,11 @@ class HomeAssistantClient(AutomationMixin, ScriptMixin):
                     return await response.json()
             except (aiohttp.ClientError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError) as e:
                 last_error = e
-                if attempt < self._MAX_RETRIES - 1:
+                if attempt < attempts - 1:
                     logger.warning(f"HA connection error ({type(e).__name__}), retrying ({attempt + 1}/{self._MAX_RETRIES})...")
                     await asyncio.sleep(self._RETRY_BACKOFF[attempt])
                 else:
-                    logger.error(f"Connection error to HA after {self._MAX_RETRIES} attempts: {e}")
+                    logger.error(f"Connection error to HA after {attempts} attempts: {e}")
                     raise Exception(f"Failed to connect to Home Assistant: {e}")
         
         raise Exception(f"Failed to connect to Home Assistant: {last_error}")
@@ -158,7 +159,7 @@ class HomeAssistantClient(AutomationMixin, ScriptMixin):
             # Long-running operations need more time
             timeout = 300  # 5 minutes for backup/restore operations
         
-        return await self._request('POST', endpoint, data, params=params, timeout=timeout)
+        return await self._request('POST', endpoint, data, params=params, timeout=timeout, redact=True)
     
     async def get_config(self) -> Dict:
         """Get HA configuration"""

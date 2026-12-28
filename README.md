@@ -1,6 +1,6 @@
 # HA Vibecode Agent
 
-[![Version](https://img.shields.io/badge/version-2.10.52-blue.svg)](https://github.com/Coolver/home-assistant-vibecode-agent)
+[![Version](https://img.shields.io/badge/version-2.11.0-blue.svg)](https://github.com/Coolver/home-assistant-vibecode-agent)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP Package](https://img.shields.io/npm/v/@coolver/home-assistant-mcp?label=MCP%20Package)](https://www.npmjs.com/package/@coolver/home-assistant-mcp)
 [![Landing Page](https://img.shields.io/badge/Landing%20Page-coolver.github.io-blueviolet)](https://coolver.github.io/home-assistant-vibecode-agent/)
@@ -30,11 +30,13 @@ https://github.com/user-attachments/assets/0df48019-06c0-48dd-82ad-c7fe0734ddb3
 **Full YouTube Demo:**
 - [How to control Home Assistant from Cursor](https://youtu.be/xocbWonWdoc)
 
-## What's new in 2.10.52
+## What's new in 2.11.0
 
-Pair with MCP client **3.2.33**.
+Pair with MCP client **3.3.0**.
 
-You can now ask which firmware ZHA has on file, when a Zigbee device last checked in, and what temperature a radiator valve actually reports. The assistant can read an attribute directly from the device without changing it. If the device does not answer, the tool reports that separately from a temperature mismatch.
+Closing a garage door now has its own command. The agent blocks toggle for covers by default and checks the state Home Assistant reports after a close or lock request. Thanks to [@yedidel](https://github.com/yedidel) for raising [#62](https://github.com/Coolver/home-assistant-vibecode-agent/issues/62).
+
+File edits now use atomic replacement and smaller Git commits. You can choose which tools your MCP client loads. Update the agent first, then the client. Standalone users should rotate any key previously visible on the setup page.
 
 The longer note is in the changelog. That is the text Home Assistant shows as the add-on update info.
 
@@ -192,13 +194,7 @@ docker compose -f docker-compose.standalone.yml up -d
 
 #### 4. Get the API key
 
-The agent auto-generates an API key on first start. View it in the logs:
-
-```bash
-docker compose -f docker-compose.standalone.yml logs | grep "API Key"
-```
-
-Or read it directly from the config directory:
+The agent generates an API key on first start. Read it locally from the mounted configuration directory. Standalone setup pages and logs do not display the key.
 
 ```bash
 cat /path/to/homeassistant/config/.ha_cursor_agent_key
@@ -433,3 +429,31 @@ MIT License - See LICENSE file
 ---
 
 **Ready to give your AI full control of Home Assistant? Install now!** 🚀
+
+## Direct lock and cover commands
+
+Upgrade the agent first, then the MCP client. Set the add-on option `access_control_mode` or standalone environment variable `ACCESS_CONTROL_MODE` and restart the agent. The policy applies to both REST and WebSocket dispatch through the generic service API.
+
+| Mode | Direct commands |
+|---|---|
+| `protected` (default) | Use the six directional tools below. Generic lock and cover calls are blocked except position and explicit tilt controls for one verified shade. |
+| `strict` | Allow lock, close cover and stop cover only for those two domains. Unknown mode values also select this policy. |
+| `unrestricted` | Allow generic services including toggle. This disables the directional policy. Format checks, time limits and single dispatch still apply. |
+
+Use `ha_lock`, `ha_unlock`, `ha_open_lock` (unlatch), `ha_open_cover`, `ha_close_cover` or `ha_stop_cover`. Each accepts one matching entity ID. For example, POST `{"entity_id":"cover.garage","wait_timeout":30}` to `/api/entities/access/close_cover`. No PIN, arbitrary service data, area selectors or target lists are accepted by these tools.
+
+State checks default to 15 seconds after dispatch, up to 60. A timeout means the outcome is uncertain. Inspect the state before retrying. Unlatch and stop return `verified: null` because they lack a universal final state. A verified state reflects what Home Assistant reported. A group entity may control multiple devices.
+
+In protected mode, position and tilt services require one available cover with class awning, blind, curtain, shade or shutter. Both restrictive modes require explicit targets for generic Home Assistant turn_on, turn_off and toggle and reject groups, locks and covers there. Prefer domain-specific services. Generic `wait_for_state` requires one entity and returns `success: false` on timeout.
+
+This protects direct service selection. Scripts, scenes, automations, custom integrations, configuration changes and physical relays can still operate devices. Restrict access to the agent itself and require approval for sensitive writes in your MCP host. Existing standalone users should rotate keys previously visible on setup pages or saved in backup history. Newly generated keys use file mode 0600.
+
+## File updates and Git snapshots
+
+The first automatic Git commit establishes a full baseline. Subsequent file writes, appends and deletes commit only that path, including a backup of unrecorded edits to the same file when requested outside a checkpoint. Use checkpoints or a manual commit to capture unrelated external edits. Pending-change inspection still compares the whole configuration. Disabling automatic Git skips per-file synchronization.
+
+GET `/api/files/read` returns the content and its SHA-256 revision. POST the path, content and `expected_revision` to `/api/files/write_if_current` to reject stale writes. Use `missing` for create-only. The existing write and append routes also accept this field. HTTP 409 means the file is busy or has changed. Reread and merge before retrying. Omitting a revision allows later sequential replacements.
+
+File changes use a temporary file in the same directory, flush and fsync, then atomic replacement. Existing owner, group and Unix mode are retained. Concurrent appends in the same agent process validate the combined content under a per-file lock. A Git failure after publication leaves the new file in place and returns a warning. Check pending changes before resubmitting an append.
+
+Atomicity applies per file. A multi-file update can partially complete. Independent processes and external editors do not share the agent's locks. Extended attributes and ACLs are not copied by the replacement operation.

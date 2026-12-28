@@ -1,21 +1,21 @@
 """Helpers API endpoints"""
 from fastapi import APIRouter, HTTPException, Query
 import logging
-import os
+import asyncio
 import yaml
-import aiofiles
-from typing import Dict, Any, Optional
+from typing import Dict, Optional
 
 from app.models.schemas import HelperCreate, Response
 from app.services.ha_client import ha_client
 from app.services.ha_websocket import get_ws_client
-from app.services.git_manager import git_manager
+from app.services.file_manager import file_manager, revision, FileConflictError
 from app.utils.pagination import filter_items_by_search, paginate_items
 
 router = APIRouter()
 logger = logging.getLogger('ha_cursor_agent')
 
-CONFIG_FILE = "/config/configuration.yaml"
+CONFIG_FILE = "configuration.yaml"
+_helper_lock = asyncio.Lock()
 
 # Each helper-type domain gets its own YAML file which is referenced from configuration.yaml via:
 #   <domain>: !include <file>
@@ -23,62 +23,42 @@ CONFIG_FILE = "/config/configuration.yaml"
 #   group: !include groups.yaml
 #   utility_meter: !include utility_meter.yaml
 HELPER_FILES = {
-    'input_boolean': '/config/input_boolean.yaml',
-    'input_text': '/config/input_text.yaml',
-    'input_number': '/config/input_number.yaml',
-    'input_datetime': '/config/input_datetime.yaml',
-    'input_select': '/config/input_select.yaml',
+    'input_boolean': 'input_boolean.yaml',
+    'input_text': 'input_text.yaml',
+    'input_number': 'input_number.yaml',
+    'input_datetime': 'input_datetime.yaml',
+    'input_select': 'input_select.yaml',
     # YAML-based helpers that behave similarly to input_* from AI perspective
     # These are not "input helpers" in HA UI, but are commonly used as building blocks
     # and can be safely managed via YAML with the same pattern.
-    'group': '/config/groups.yaml',
-    'utility_meter': '/config/utility_meter.yaml',
+    'group': 'groups.yaml',
+    'utility_meter': 'utility_meter.yaml',
 }
 
 
-async def _load_helper_file(domain: str) -> Dict[str, Any]:
-    """Load helper file for specific domain"""
-    file_path = HELPER_FILES.get(domain)
-    if not file_path or not os.path.exists(file_path):
-        return {}
-    
-    async with aiofiles.open(file_path, 'r') as f:
-        raw = await f.read()
-    return yaml.safe_load(raw) or {}
+async def _load_helper_file(domain):
+    try:
+        raw = await file_manager.read_file(HELPER_FILES[domain], suppress_not_found_logging=True)
+    except FileNotFoundError:
+        return {}, "missing"
+    return yaml.safe_load(raw) or {}, revision(raw)
 
 
-async def _save_helper_file(domain: str, data: Dict[str, Any]) -> None:
-    """Save helper file for specific domain"""
-    file_path = HELPER_FILES.get(domain)
-    if not file_path:
-        raise ValueError(f"Unknown domain: {domain}")
-    
+async def _save_helper_file(domain, data, expected, message):
     content = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    async with aiofiles.open(file_path, 'w') as f:
-        await f.write(content)
-    logger.info(f"Saved {file_path}")
+    await file_manager.write_file(HELPER_FILES[domain], content, commit_message=message,
+                                  expected_revision=expected)
 
 
-async def _ensure_domain_in_config(domain: str) -> None:
-    """Ensure helper domain is included in configuration.yaml"""
-    if not os.path.exists(CONFIG_FILE):
-        logger.warning(f"{CONFIG_FILE} not found")
+async def _ensure_domain_in_config(domain):
+    try:
+        config = await file_manager.read_file(CONFIG_FILE, suppress_not_found_logging=True)
+    except FileNotFoundError:
+        logger.warning("Missing configuration.yaml")
         return
-    
-    async with aiofiles.open(CONFIG_FILE, 'r') as f:
-        config_content = await f.read()
-    
-    file_name = HELPER_FILES[domain].split('/')[-1]
-    include_line = f"{domain}: !include {file_name}"
-    
-    if include_line in config_content:
-        logger.info(f"{domain} already referenced in configuration.yaml")
-        return
-    
-    async with aiofiles.open(CONFIG_FILE, 'a') as f:
-        await f.write(f'\n{include_line}\n')
-    
-    logger.info(f"Added {domain} reference to configuration.yaml")
+    include = f"{domain}: !include {HELPER_FILES[domain]}"
+    if include not in config:
+        await file_manager.append_file(CONFIG_FILE, include + "\n", expected_revision=revision(config))
 
 
 def _generate_entity_id(domain: str, name: str, existing_helpers: Dict) -> str:
@@ -251,25 +231,15 @@ async def create_helper(helper: HelperCreate):
         
         helper_name = helper.config['name']
         
-        # Load existing helpers for this domain
-        domain_helpers = await _load_helper_file(helper.type)
-        
-        # Generate entity_id
-        entity_id = _generate_entity_id(helper.type, helper_name, domain_helpers)
-        
-        # Remove 'name' from config as it's used as the key
-        config_without_name = {k: v for k, v in helper.config.items() if k != 'name'}
-        config_without_name['name'] = helper_name  # Add it back as a value
-        
-        # Add helper to domain data
-        domain_helpers[entity_id] = config_without_name
-        
-        # Save domain file
-        await _save_helper_file(helper.type, domain_helpers)
-        
-        # Ensure domain is included in configuration.yaml
-        await _ensure_domain_in_config(helper.type)
-        
+        async with _helper_lock:
+            domain_helpers, expected = await _load_helper_file(helper.type)
+            entity_id = _generate_entity_id(helper.type, helper_name, domain_helpers)
+            helper_config = dict(helper.config)
+            domain_helpers[entity_id] = helper_config
+            await _save_helper_file(helper.type, domain_helpers, expected,
+                                    helper.commit_message or f"Create helper: {helper.type}.{entity_id}")
+            await _ensure_domain_in_config(helper.type)
+
         # Reload the specific helper domain
         ws_client = await get_ws_client()
         await ws_client.call_service(helper.type, 'reload', {})
@@ -277,21 +247,17 @@ async def create_helper(helper: HelperCreate):
         
         full_entity_id = f"{helper.type}.{entity_id}"
         
-        # Commit changes (only if auto mode is enabled)
-        if git_manager.git_versioning_auto:
-            commit_msg = helper.commit_message or f"Create helper: {full_entity_id} - {helper_name}"
-            await git_manager.commit_changes(
-                commit_msg,
-                skip_if_processing=False
-            )
-        
         logger.info(f"Created helper: {full_entity_id} - {helper_name}")
         
         return Response(
             success=True,
             message=f"Helper created: {full_entity_id} - {helper_name}",
-            data={"entity_id": full_entity_id, "name": helper_name, "config": config_without_name}
+            data={"entity_id": full_entity_id, "name": helper_name, "config": helper_config}
         )
+    except FileConflictError as e:
+        raise HTTPException(409, str(e)) from e
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to create helper: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -325,11 +291,11 @@ async def delete_helper(entity_id: str, commit_message: Optional[str] = Query(No
         
         # Try to delete from YAML first
         try:
-            domain_helpers = await _load_helper_file(domain)
+            domain_helpers, expected = await _load_helper_file(domain)
             if helper_id in domain_helpers:
                 # Remove helper from YAML
                 del domain_helpers[helper_id]
-                await _save_helper_file(domain, domain_helpers)
+                await _save_helper_file(domain, domain_helpers, expected, commit_message or f"Delete helper: {entity_id}")
                 
                 # Reload the specific helper domain
                 ws_client = await get_ws_client()
@@ -338,6 +304,8 @@ async def delete_helper(entity_id: str, commit_message: Optional[str] = Query(No
                 deleted_via_yaml = True
             else:
                 logger.debug(f"Helper {entity_id} not found in YAML file (may be storage helper or already removed)")
+        except FileConflictError as e:
+            raise HTTPException(409, str(e)) from e
         except Exception as e:
             logger.debug(f"Could not check/delete from YAML for {entity_id}: {e}")
         
@@ -555,14 +523,6 @@ async def delete_helper(entity_id: str, commit_message: Optional[str] = Query(No
                 # Helper doesn't exist - return 404
                 if not deleted_via_yaml:
                     raise HTTPException(status_code=404, detail=f"Helper {entity_id} not found in {HELPER_FILES[domain]} and does not exist as an entity")
-        
-        # Commit changes if YAML was modified
-        if deleted_via_yaml and git_manager.git_versioning_auto:
-            commit_msg = commit_message or f"Delete helper: {entity_id}"
-            await git_manager.commit_changes(
-                commit_msg,
-                skip_if_processing=False
-            )
         
         method_used = []
         if deleted_via_yaml:

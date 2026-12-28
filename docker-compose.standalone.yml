@@ -16,6 +16,7 @@ services:
       - GIT_VERSIONING_AUTO=${GIT_VERSIONING_AUTO:-true}
       - IGNORE_DIRS=${IGNORE_DIRS:-}
       - MAX_BACKUPS=${MAX_BACKUPS:-30}
+      - ACCESS_CONTROL_MODE=${ACCESS_CONTROL_MODE:-protected}
       - CONFIG_PATH=/config
     volumes:
       - ${HA_CONFIG_PATH:-/path/to/ha/config}:/config

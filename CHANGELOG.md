@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.11.0] - 2026-12-28
+
+**Pair with MCP client 3.3.0.** Update the agent first, then restart your MCP client with the new version.
+
+Thank you, [@yedidel](https://github.com/yedidel) (Yedidel Louck), for pointing out in [#62](https://github.com/Coolver/home-assistant-vibecode-agent/issues/62) how a request to close an already closed garage door could open it if the assistant chose `cover.toggle`.
+
+### Close the garage door, even if it is already closed
+
+Lock, unlock, unlatch, open, close and stop each have a separate tool. The default `protected` mode blocks generic lock and cover commands, including toggle. You can still set the position or tilt of an individual blind or shade when Home Assistant identifies it as such.
+
+After a lock, unlock, open or close request, the agent checks the state Home Assistant reports. If the check times out, the assistant sees that the result is uncertain. Stop and unlatch report only whether the command was sent. The agent no longer repeats service calls automatically after a connection failure or gateway timeout.
+
+Set `access_control_mode` to `strict` to disable direct opening and unlocking, including opening blinds. Choose `unrestricted` to allow generic calls again. Standalone Docker reads `ACCESS_CONTROL_MODE`. These settings cover direct commands. Scripts, scenes and automations can still operate devices.
+
+### Smaller Git commits and safer file edits
+
+After the first snapshot, saving a file updates just that path in the shadow Git repository. Checkpoints and manual commits still pick up changes made elsewhere. The agent keeps the Git author when it trims history and repairs missing author settings on startup.
+
+The agent writes a complete temporary file before replacing the original. If you and the assistant edit the same YAML, a write using the earlier revision now reports a conflict so you can merge the changes. Concurrent appends are checked in order.
+
+### Where to find your agent key
+
+Standalone setup pages no longer display the key. Read `.ha_cursor_agent_key` in the mounted configuration directory. Add-on users can still use **Open Web UI** in Home Assistant.
+
+Rotate any key that was visible to others or saved in backup history. New snapshots exclude the key file. Existing history stays intact.
+
+### A room filter stays in effect
+
+If the agent cannot load the registries needed to filter a snapshot by room, it now returns an error. An entity's own room takes priority over the room assigned to its device.
+
 ## [2.10.52] - 2026-12-27
 
 **Pair with MCP client 3.2.33.**

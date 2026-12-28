@@ -94,3 +94,17 @@ def test_successful_result_is_returned_unchanged(result):
 
     assert asyncio.run(client.update_entity_registry("sensor.example", name="Example")) == result
     assert client.pending_requests == {}
+
+
+def test_cancelled_websocket_call_releases_pending_request():
+    async def run():
+        client = responding_client({})
+        sent = asyncio.Event()
+        client.ws.send_json = AsyncMock(side_effect=lambda _: sent.set())
+        task = asyncio.create_task(client._send_message({"type": "get_states"}))
+        await sent.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client.pending_requests == {}
+    asyncio.run(run())

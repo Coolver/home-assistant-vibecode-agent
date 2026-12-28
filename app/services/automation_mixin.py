@@ -1,5 +1,6 @@
 """Automation CRUD operations mixin for HomeAssistantClient"""
 import logging
+from app.services.file_manager import revision
 from typing import Dict, List
 
 logger = logging.getLogger('ha_cursor_agent')
@@ -722,7 +723,7 @@ class AutomationMixin:
                 automations = yaml.safe_load(content) or []
                 automations = [auto for auto in automations if auto.get('id') != automation_id]
                 new_content = yaml.dump(automations, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
                 
             elif location['location'] == 'packages':
                 # Delete from packages/*.yaml
@@ -734,7 +735,7 @@ class AutomationMixin:
                     if location['key'] in data['automation']:
                         del data['automation'][location['key']]
                 new_content = yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
                 
             elif location['location'] == 'storage':
                 # Delete from .storage/automation.storage (JSON)
@@ -742,7 +743,7 @@ class AutomationMixin:
                 storage_data = json.loads(content)
                 storage_data['data']['automations'] = [auto for auto in storage_data['data']['automations'] if auto.get('id') != automation_id]
                 new_content = json.dumps(storage_data, indent=2, ensure_ascii=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
 
             elif location['location'] == 'automations_dir':
                 # Delete from automations/*.yaml (flat list format)
@@ -750,7 +751,7 @@ class AutomationMixin:
                 automations = yaml.safe_load(content) or []
                 automations = [auto for auto in automations if auto.get('id') != automation_id]
                 new_content = yaml.dump(automations, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
 
             # Remove from Entity Registry - try to match by id, entity_id, and alias
             try:

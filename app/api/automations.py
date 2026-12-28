@@ -427,7 +427,7 @@ async def _export_automations_to_git(commit_message: str):
             pass
         
         # Export each automation to its own file (using cached location data)
-        exported_count = 0
+        documents = {}
         for automation in automations:
             automation_id = automation.get('id')
             if not automation_id:
@@ -442,8 +442,7 @@ async def _export_automations_to_git(commit_message: str):
             # Write automation to export/automations/<id>.yaml
             automation_file = export_dir / f"{automation_id}.yaml"
             automation_yaml = yaml.dump(automation_with_meta, allow_unicode=True, default_flow_style=False, sort_keys=False)
-            automation_file.write_text(automation_yaml, encoding='utf-8')
-            exported_count += 1
+            documents[automation_file] = automation_yaml
         
         # Also create an index file with all automation IDs for easy reference
         index_file = export_dir / 'index.yaml'
@@ -453,17 +452,8 @@ async def _export_automations_to_git(commit_message: str):
             'exported_at': datetime.now().isoformat()
         }
         index_yaml = yaml.dump(index_data, allow_unicode=True, default_flow_style=False)
-        index_file.write_text(index_yaml, encoding='utf-8')
-        
-        # Add to Git and commit
-        try:
-            git_manager.repo.git.add(str(export_dir))
-            if git_manager.git_versioning_auto:
-                git_manager.repo.index.commit(commit_message)
-                logger.info(f"Exported {exported_count} automations to Git: {commit_message}")
-        except Exception as git_error:
-            logger.warning(f"Failed to commit automation export to Git: {git_error}")
-            
+        documents[index_file] = index_yaml
+        await git_manager.save_export(export_dir, documents, commit_message)
     except Exception as e:
         logger.error(f"Failed to export automations to Git: {e}")
         # Don't fail the main operation if Git export fails

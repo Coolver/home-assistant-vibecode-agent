@@ -1,5 +1,13 @@
 # API ENDPOINTS SUMMARY
 
+## Locks and covers
+
+Confirm the requested direction and exact entity. Use ha_lock, ha_unlock, ha_open_lock (unlatch), ha_open_cover, ha_close_cover or ha_stop_cover. Direct API clients POST to `/api/entities/access/{action}` with the tool name minus `ha_` and one JSON field `entity_id`. Never substitute toggle, scripts or scenes for a denied command. Only report a confirmed state when verified is true. If dispatch is uncertain or the check times out, read the state before considering another action.
+
+## File updates
+
+Read the current file first. Send its revision as expected_revision to ha_write_file or POST /api/files/write_if_current. To create a new file only, use "missing". On HTTP 409 reread and merge. If a file changed but the Git commit failed, inspect pending changes before retrying. Use checkpoints for a full configuration snapshot.
+
 ## Quick Reference
 
 | Category | Endpoints |

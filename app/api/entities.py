@@ -1,13 +1,13 @@
 """Entities API endpoints"""
-import asyncio
 from fastapi import APIRouter, HTTPException, Query, Body
 from typing import List, Optional, Dict, Any
 import logging
 import math
 import json
 
-from rapidfuzz import fuzz, process as fuzz_process
+from rapidfuzz import fuzz
 from app.services.ha_client import ha_client
+from app.api.access_control import ENTITY, access_command, check_service, wait_for_state as poll_state
 
 router = APIRouter()
 logger = logging.getLogger('ha_cursor_agent')
@@ -86,26 +86,26 @@ async def list_entities(
         
         # Search by entity_id or friendly_name
         if search:
+            search_lower = search.lower()
             if fuzzy:
                 scored = []
                 for s in states:
                     entity_id = s['entity_id']
-                    friendly_name = s.get('attributes', {}).get('friendly_name', '')
+                    friendly_name = (s.get('attributes', {}).get('friendly_name') or '')
                     score = max(
-                        fuzz.partial_ratio(search.lower(), entity_id.lower()),
-                        fuzz.partial_ratio(search.lower(), friendly_name.lower()),
+                        fuzz.partial_ratio(search_lower, entity_id.lower()),
+                        fuzz.partial_ratio(search_lower, friendly_name.lower()),
                     )
                     if score >= fuzzy_threshold:
                         scored.append((s, score))
                 scored.sort(key=lambda x: x[1], reverse=True)
                 states = [s for s, _ in scored]
             else:
-                search_lower = search.lower()
                 states = [
                     s
                     for s in states
                     if search_lower in s['entity_id'].lower()
-                    or search_lower in s.get('attributes', {}).get('friendly_name', '').lower()
+                    or search_lower in (s.get('attributes', {}).get('friendly_name') or '').lower()
                 ]
         
         total = len(states)
@@ -244,6 +244,11 @@ async def list_services():
         logger.error(f"Failed to list services: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+router.add_api_route("/access/{action}", access_command, methods=["POST"])
+
+
+# New MCP clients use this alias for sensitive domains so older agents fail closed.
+@router.post("/guarded_service")
 @router.post("/call_service")
 async def call_service(
     domain: str = Body(..., description="Service domain (e.g., 'number', 'light', 'climate')"),
@@ -252,7 +257,7 @@ async def call_service(
     target: Optional[Any] = Body(None, description="Target entity/entities (e.g., {'entity_id': 'light.living_room'})"),
     data_alias: Optional[Any] = Body(None, alias="data", description="Backward-compatible alias for service_data"),
     wait_for_state: Optional[str] = Body(None, description="If set, poll the target entity until it reaches this state (e.g., 'on', 'off', '21.0')"),
-    wait_timeout: float = Body(10.0, description="Max seconds to wait for state change (default 10). Only used with wait_for_state."),
+    wait_timeout: float = Body(10.0, gt=0, le=60, allow_inf_nan=False, description="Max seconds to wait for state change (default 10). Only used with wait_for_state."),
     return_response: bool = Body(False, description="Ask Home Assistant for the service's return value. Needed for weather.get_forecasts, calendar.get_events, todo.get_items, and any service that refuses a caller that does not accept a response."),
 ):
     """
@@ -265,12 +270,13 @@ async def call_service(
     - Turn on and wait: {"domain": "light", "service": "turn_on", "target": {"entity_id": "light.living_room"}, "wait_for_state": "on"}
     """
     try:
-        service_data = _parse_dict_like(service_data)
-
-        if service_data is None and data_alias is not None:
-            service_data = _parse_dict_like(data_alias)
-
-        target = _parse_dict_like(target)
+        raw_data = service_data if service_data is not None else data_alias
+        service_data = _parse_dict_like(raw_data)
+        raw_target = target
+        target = _parse_dict_like(raw_target)
+        if (raw_data is not None and service_data is None) or (raw_target is not None and target is None):
+            raise HTTPException(422, "Invalid service data or target object.")
+        await check_service(domain, service, service_data or {}, target or {})
 
         # Combine service_data and target into data dict
         data = {}
@@ -286,6 +292,12 @@ async def call_service(
             if not any(k in data for k in ['entity_id', 'area_id', 'device_id']):
                 data['target'] = target
         
+        if wait_for_state and (
+            not isinstance(data.get("entity_id"), str) or not ENTITY.fullmatch(data["entity_id"])
+            or any(k in data for k in ("area_id", "device_id", "floor_id", "label_id"))
+        ):
+            raise HTTPException(422, "wait_for_state requires one entity ID.")
+
         if return_response:
             # The REST service API drops the return value, and Home Assistant
             # refuses services that require a response consumer. The WebSocket
@@ -313,32 +325,12 @@ async def call_service(
         if return_response:
             response["response"] = result.get("response") if isinstance(result, dict) else None
 
-        # Poll for expected state if requested
-        if wait_for_state and data.get('entity_id'):
-            entity_id = data['entity_id']
-            poll_interval = 0.5
-            elapsed = 0.0
-            state_reached = False
-
-            while elapsed < wait_timeout:
-                await asyncio.sleep(poll_interval)
-                elapsed += poll_interval
-                try:
-                    state_obj = await ha_client.get_state(entity_id)
-                    current_state = state_obj.get('state', '') if isinstance(state_obj, dict) else ''
-                    if str(current_state).lower() == str(wait_for_state).lower():
-                        state_reached = True
-                        break
-                except Exception:
-                    pass
-
-            response["wait_for_state"] = {
-                "expected": wait_for_state,
-                "reached": state_reached,
-                "elapsed_seconds": round(elapsed, 1),
-            }
-
+        if wait_for_state:
+            response["wait_for_state"] = await poll_state(data["entity_id"], wait_for_state, wait_timeout)
+            response["success"] = response["wait_for_state"]["reached"]
         return response
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to call service {domain}.{service}: {e}")
         raise HTTPException(status_code=500, detail=f"Service call failed: {str(e)}")

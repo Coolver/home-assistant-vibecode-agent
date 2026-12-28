@@ -49,5 +49,5 @@ We will acknowledge receipt within 48 hours and provide a timeline for a fix.
 - Service calls can affect physical devices — always review AI actions before confirming
 - The MCP package runs with `npx` which downloads from npm — pin the version for production use:
   ```
-  npx -y @coolver/home-assistant-mcp@3.2.33
+  npx -y @coolver/home-assistant-mcp@3.3.0
   ```

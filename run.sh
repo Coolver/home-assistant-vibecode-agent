@@ -18,6 +18,12 @@ else
     ALLOW_SENSITIVE_FILES=false
 fi
 
+ACCESS_CONTROL_MODE=protected
+if bashio::config.exists 'access_control_mode'; then
+    ACCESS_CONTROL_MODE=$(bashio::config 'access_control_mode')
+fi
+export ACCESS_CONTROL_MODE
+
 # Get Home Assistant details
 HA_TOKEN="${SUPERVISOR_TOKEN}"
 HA_URL="http://supervisor/core"

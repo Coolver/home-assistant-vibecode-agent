@@ -1,5 +1,12 @@
 """File management service"""
+import asyncio
 import os
+import hashlib
+import stat
+import secrets
+import shutil
+from contextlib import contextmanager, nullcontext
+from weakref import WeakValueDictionary
 import aiofiles
 import yaml
 from pathlib import Path
@@ -12,6 +19,61 @@ _BLOCKED_FILENAMES = {"secrets.yaml", ".secrets.yaml"}
 _BLOCKED_SUFFIXES = (".key", ".pem", ".crt")
 _BLOCKED_STORAGE_EXACT = {"core.config_entries", "cloud", "application_credentials"}
 _BLOCKED_STORAGE_PREFIXES = ("auth", "http")
+
+
+class FileConflictError(Exception):
+    """The content changed since the caller read it."""
+
+
+def revision(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _identity(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Expected a regular file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def atomic_output(path, identity):
+    """Publish one complete file in place. New files follow the process umask."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(".ha-write-" + secrets.token_hex(16))
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if identity else 0o666)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            yield stream
+            stream.flush()
+            if identity is not None:
+                old = path.stat()
+                current = os.fstat(fd)
+                if (old.st_uid, old.st_gid) != (current.st_uid, current.st_gid):
+                    os.fchown(fd, old.st_uid, old.st_gid)
+                os.fchmod(fd, stat.S_IMODE(old.st_mode))
+            os.fsync(fd)
+        if _identity(path) != identity:
+            raise FileConflictError("File changed during save. Read it again.")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _replace(path, content, identity):
+    with atomic_output(path, identity) as stream:
+        stream.write(content.encode("utf-8"))
+
+
+def restore_file(source, target):
+    identity = _identity(target)
+    with source.open("rb") as src, atomic_output(target, identity) as dst:
+        shutil.copyfileobj(src, dst)
+        if identity is None:
+            os.fchmod(dst.fileno(), stat.S_IMODE(source.stat().st_mode))
 
 
 class SensitivePathError(ValueError):
@@ -28,6 +90,8 @@ def is_sensitive_relative_path(relative_path: str) -> bool:
     Dashboards and the rest of `.storage` (registries, lovelace) stay readable.
     `ALLOW_SENSITIVE_FILES=true` turns the block off.
     """
+    if Path(relative_path).name.startswith((".ha_cursor_agent_key", ".ha-write-")):
+        return True
     if allow_sensitive_files():
         return False
     rel = relative_path.replace("\\", "/").strip("/")
@@ -58,6 +122,7 @@ class FileManager:
     """Manages Home Assistant configuration files"""
     
     def __init__(self):
+        self._locks = WeakValueDictionary()
         self.config_path = Path(os.getenv('CONFIG_PATH', '/config'))
     
     def _get_full_path(self, relative_path: str) -> Path:
@@ -91,7 +156,10 @@ class FileManager:
         return full_path
     
     async def list_files(self, directory: str = "", pattern: str = "*") -> List[Dict]:
-        """List files in directory"""
+        """Run recursive traversal and sorting outside the API event loop."""
+        return await asyncio.to_thread(self._list_files, directory, pattern)
+
+    def _list_files(self, directory: str, pattern: str) -> List[Dict]:
         try:
             dir_path = self._get_full_path(directory)
             
@@ -104,11 +172,12 @@ class FileManager:
                     rel_path = item.relative_to(self.config_path)
                     if is_sensitive_relative_path(rel_path.as_posix()):
                         continue
+                    stat = item.stat()
                     files.append({
                         "path": str(rel_path),
                         "name": item.name,
-                        "size": item.stat().st_size,
-                        "modified": item.stat().st_mtime,
+                        "size": stat.st_size,
+                        "modified": stat.st_mtime,
                         "is_yaml": item.suffix in ['.yaml', '.yml']
                     })
             
@@ -130,7 +199,7 @@ class FileManager:
             if not full_path.exists():
                 raise FileNotFoundError(f"File not found: {file_path}")
             
-            async with aiofiles.open(full_path, 'r', encoding='utf-8') as f:
+            async with aiofiles.open(full_path, 'r', encoding='utf-8', newline='') as f:
                 content = await f.read()
             
             logger.info(f"Read file: {file_path} ({len(content)} bytes)")
@@ -145,128 +214,82 @@ class FileManager:
             logger.error(f"Error reading file {file_path}: {e}")
             raise
     
-    async def write_file(self, file_path: str, content: str, create_backup: bool = True, commit_message: Optional[str] = None) -> Dict:
-        """Write file contents
-        
-        Args:
-            file_path: Relative path to file
-            content: File content to write
-            create_backup: Whether to create backup before writing
-            commit_message: Optional custom commit message for Git backup
-        """
-        try:
-            from app.services.git_manager import git_manager
-            full_path = self._get_full_path(file_path)
-            
-            # Create backup if file exists (but skip if processing request - checkpoint already created)
-            backup_path = None
-            if create_backup and full_path.exists():
-                backup_msg = f"Backup before writing {file_path}"
-                backup_path = await git_manager.commit_changes(
-                    backup_msg,
-                    skip_if_processing=True
-                )
-            
-            # Create parent directories if needed
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            # Write file
-            async with aiofiles.open(full_path, 'w', encoding='utf-8') as f:
-                await f.write(content)
-            
-            logger.info(f"Wrote file: {file_path} ({len(content)} bytes)")
-            
-            # Commit the write even if a checkpoint is open. The checkpoint
-            # already stored the previous state; skipping here dropped the edit.
-            commit_hash = None
-            if git_manager.git_versioning_auto:
-                commit_msg = commit_message or f"Write file: {file_path}"
-                commit_hash = await git_manager.commit_changes(
-                    commit_msg,
-                    skip_if_processing=False
-                )
-            
-            return {
-                "success": True,
-                "path": file_path,
-                "size": len(content),
-                "backup": backup_path,
-                "commit": commit_hash
-            }
-        except Exception as e:
-            logger.error(f"Error writing file {file_path}: {e}")
-            raise
-    
-    async def append_file(self, file_path: str, content: str, commit_message: Optional[str] = None) -> Dict:
-        """Append content to file
-        
-        Args:
-            file_path: Relative path to file
-            content: Content to append
-            commit_message: Optional custom commit message for Git backup
-        """
-        try:
-            full_path = self._get_full_path(file_path)
-            
-            # Create file if doesn't exist
-            if not full_path.exists():
-                full_path.parent.mkdir(parents=True, exist_ok=True)
-                full_path.touch()
-            
-            # Read existing content
-            async with aiofiles.open(full_path, 'r', encoding='utf-8') as f:
-                existing = await f.read()
-            
-            # Append new content
-            new_content = existing + '\n' + content if existing else content
-            
-            # Write back
-            async with aiofiles.open(full_path, 'w', encoding='utf-8') as f:
-                await f.write(new_content)
-            
-            logger.info(f"Appended to file: {file_path} ({len(content)} bytes)")
-            
-            return {
-                "success": True,
-                "path": file_path,
-                "added_bytes": len(content),
-                "total_size": len(new_content)
-            }
-        except Exception as e:
-            logger.error(f"Error appending to file {file_path}: {e}")
-            raise
-    
-    async def delete_file(self, file_path: str) -> Dict:
-        """Delete file"""
-        try:
-            full_path = self._get_full_path(file_path)
-            
-            if not full_path.exists():
-                raise FileNotFoundError(f"File not found: {file_path}")
-            
-            # Backup before delete (but skip if processing request - checkpoint already created)
-            from app.services.git_manager import git_manager
-            await git_manager.commit_changes(
-                f"Backup before deleting {file_path}",
-                skip_if_processing=True
-            )
-            
-            full_path.unlink()
+    async def write_file(self, file_path: str, content: str, create_backup: bool = True,
+                         commit_message: Optional[str] = None, *, expected_revision=None) -> Dict:
+        return await self._change(file_path, "write", content, create_backup, commit_message,
+                                  expected_revision=expected_revision)
 
-            commit_hash = None
-            if git_manager.git_versioning_auto:
-                commit_hash = await git_manager.commit_changes(
-                    f"Delete file: {file_path}",
-                    skip_if_processing=False,
-                )
-            
-            logger.info(f"Deleted file: {file_path}")
-            
-            return {"success": True, "path": file_path, "commit": commit_hash}
-        except Exception as e:
-            logger.error(f"Error deleting file {file_path}: {e}")
+    async def append_file(self, file_path: str, content: str, commit_message: Optional[str] = None,
+                          *, validate=None, expected_revision=None) -> Dict:
+        return await self._change(file_path, "append", content, True, commit_message,
+                                  validate=validate, expected_revision=expected_revision)
+
+    async def delete_file(self, file_path: str, *, create_backup=True) -> Dict:
+        return await self._change(file_path, "delete", "", create_backup, None)
+
+    async def _change(self, file_path, action, content, backup, message, **options):
+        # Keep locks until the worker actually stops, including on client disconnect.
+        task = asyncio.create_task(self._change_locked(file_path, action, content, backup,
+                                                       message, **options))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
             raise
-    
+
+    async def _change_locked(self, file_path, action, content, backup, message,
+                             validate=None, expected_revision=None):
+        from app.services.git_manager import git_manager
+
+        requested = self._get_full_path(file_path)
+        if action == "delete" and requested.is_symlink():
+            raise ValueError("Refusing to delete a symbolic link or its target")
+        path = requested.resolve()
+        lock = self._locks.setdefault(path, asyncio.Lock())
+        # Appends deliberately read the latest value. Replacements/deletes
+        # queued behind another mutation must not silently overwrite its result.
+        if action != "append" and lock.locked():
+            raise FileConflictError("Another edit is in progress. Read the file again.")
+        async with lock:
+            identity = _identity(path)
+            if action == "delete" and identity is None:
+                raise FileNotFoundError(file_path)
+            previous = ""
+            if identity is not None and (action == "append" or expected_revision is not None):
+                previous = await self.read_file(file_path)
+            if expected_revision is not None:
+                actual = revision(previous) if identity else "missing"
+                if actual != expected_revision:
+                    raise FileConflictError("File changed. Read it again and merge your edits.")
+            updated = previous + "\n" + content if action == "append" and previous else content
+            if validate:
+                await asyncio.to_thread(validate, file_path, updated)
+
+            versioned = git_manager.git_versioning_auto and git_manager.repo is not None
+            result = {"success": True, "path": file_path, "backup": None, "commit": None}
+            async with git_manager._git_lock if versioned else nullcontext():
+                if versioned and identity and backup and not git_manager.processing_request:
+                    result["backup"] = await git_manager.commit_file_locked(
+                        path, f"Backup before {action}: {file_path}")
+                if action == "delete":
+                    if _identity(path) != identity:
+                        raise FileConflictError("File changed before deletion.")
+                    path.unlink()
+                else:
+                    await asyncio.to_thread(_replace, path, updated, identity)
+                    result.update(size=len(updated), revision=revision(updated))
+                if versioned:
+                    try:
+                        result["commit"] = await git_manager.commit_file_locked(
+                            path, message or f"{action.title()} file: {file_path}")
+                    except Exception:
+                        # The edit is already visible. Retrying an append would duplicate it.
+                        result["warning"] = "File changed but Git commit failed. Check pending changes."
+            if action == "append":
+                result.update(added_bytes=len(content.encode()), total_size=len(updated),
+                              git_commit=result["commit"])
+            return result
+
     async def parse_yaml(self, file_path: str) -> Dict:
         """Parse YAML file"""
         try:

@@ -375,7 +375,7 @@ async def _export_scripts_to_git(commit_message: str):
             pass
         
         # Export each script to its own file (using cached location data)
-        exported_count = 0
+        documents = {}
         for script_id, script_config in scripts.items():
             # Add location metadata from cache if available
             script_with_meta = dict(script_config)
@@ -385,8 +385,7 @@ async def _export_scripts_to_git(commit_message: str):
             # Write script to export/scripts/<id>.yaml
             script_file = export_dir / f"{script_id}.yaml"
             script_yaml = yaml.dump(script_with_meta, allow_unicode=True, default_flow_style=False, sort_keys=False)
-            script_file.write_text(script_yaml, encoding='utf-8')
-            exported_count += 1
+            documents[script_file] = script_yaml
         
         # Also create an index file with all script IDs for easy reference
         index_file = export_dir / 'index.yaml'
@@ -396,17 +395,8 @@ async def _export_scripts_to_git(commit_message: str):
             'exported_at': datetime.now().isoformat()
         }
         index_yaml = yaml.dump(index_data, allow_unicode=True, default_flow_style=False)
-        index_file.write_text(index_yaml, encoding='utf-8')
-        
-        # Add to Git and commit
-        try:
-            git_manager.repo.git.add(str(export_dir))
-            if git_manager.git_versioning_auto:
-                git_manager.repo.index.commit(commit_message)
-                logger.info(f"Exported {exported_count} scripts to Git: {commit_message}")
-        except Exception as git_error:
-            logger.warning(f"Failed to commit script export to Git: {git_error}")
-            
+        documents[index_file] = index_yaml
+        await git_manager.save_export(export_dir, documents, commit_message)
     except Exception as e:
         logger.error(f"Failed to export scripts to Git: {e}")
         # Don't fail the main operation if Git export fails

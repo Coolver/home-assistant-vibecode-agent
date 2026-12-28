@@ -8,7 +8,7 @@ import yaml
 from app.models.schemas import Response
 from app.auth import verify_token
 from app.services.ha_client import ha_client
-from app.services.file_manager import file_manager
+from app.services.file_manager import file_manager, revision
 from app.services.git_manager import git_manager
 from app.utils.pagination import paginate_items
 from app.utils.yaml_editor import YAMLEditor
@@ -97,7 +97,7 @@ async def _remove_dashboard_from_config(filename: str) -> bool:
         
         if was_found:
             # Write updated configuration
-            await file_manager.write_file(config_path, new_config_content)
+            await file_manager.write_file(config_path, new_config_content, expected_revision=revision(config_content))
             logger.info(f"Dashboard '{dashboard_key}' removed from configuration.yaml")
             return True
         else:
@@ -164,7 +164,7 @@ async def _register_dashboard(filename: str, title: str, icon: str) -> bool:
         
         # Write updated configuration
         commit_msg = f"Register dashboard in config: {dashboard_key}"
-        await file_manager.write_file(config_path, new_config_content, commit_message=commit_msg)
+        await file_manager.write_file(config_path, new_config_content, commit_message=commit_msg, expected_revision=revision(config_content))
         
         logger.info(f"Dashboard '{dashboard_key}' registered in configuration.yaml")
         
@@ -367,15 +367,6 @@ async def apply_dashboard(request: ApplyDashboardRequest):
             logger.warning(f"Dashboard '{dashboard_key}' already exists in configuration.yaml")
             # Note: We allow overwriting, but log it
         
-        # Create backup if requested
-        if request.create_backup:
-            logger.info("Creating backup before applying dashboard")
-            backup_commit = await git_manager.commit_changes(
-                "Before applying generated dashboard",
-                skip_if_processing=True
-            )
-            logger.info(f"Backup created: {backup_commit}")
-        
         # Convert config to YAML
         dashboard_yaml = yaml.dump(
             request.dashboard_config,
@@ -387,7 +378,7 @@ async def apply_dashboard(request: ApplyDashboardRequest):
         # Write dashboard file
         lovelace_path = request.filename
         commit_msg = request.commit_message or f"Apply dashboard: {lovelace_path}"
-        await file_manager.write_file(lovelace_path, dashboard_yaml, commit_message=commit_msg)
+        await file_manager.write_file(lovelace_path, dashboard_yaml, create_backup=request.create_backup, commit_message=commit_msg)
         
         logger.info(f"Dashboard written to {lovelace_path}")
         
@@ -404,17 +395,6 @@ async def apply_dashboard(request: ApplyDashboardRequest):
                     logger.info(f"Dashboard registered in configuration.yaml")
             except Exception as reg_error:
                 logger.warning(f"Failed to auto-register dashboard: {reg_error}")
-        
-        # Commit changes (if not already committed via write_file)
-        # Note: write_file already commits if git_versioning_auto is enabled, but we may need to commit config changes
-        if request.create_backup and git_manager.git_versioning_auto:
-            if dashboard_registered:
-                # Config was changed, commit it separately
-                config_commit_msg = request.commit_message or f"Register dashboard in config: {lovelace_path}"
-                await git_manager.commit_changes(
-                    config_commit_msg,
-                    skip_if_processing=False,
-                )
         
         note = 'Dashboard created successfully!'
         if dashboard_registered:
@@ -457,15 +437,6 @@ async def delete_dashboard(filename: str, remove_from_config: bool = True, creat
     try:
         logger.info(f"Deleting dashboard: {filename}")
         
-        # Create backup if requested
-        if create_backup:
-            logger.info("Creating backup before deleting dashboard")
-            commit_msg = await git_manager.commit_changes(
-                f"Before deleting dashboard: {filename}",
-                skip_if_processing=True
-            )
-            logger.info(f"Backup created: {commit_msg}")
-        
         # Check if file exists
         try:
             await file_manager.read_file(filename)
@@ -476,14 +447,8 @@ async def delete_dashboard(filename: str, remove_from_config: bool = True, creat
                 data={'existed': False}
             )
         
-        # Delete dashboard file
-        import os
-        from pathlib import Path
-        file_path = Path('/config') / filename
-        if file_path.exists():
-            file_path.unlink()
-            logger.info(f"Dashboard file deleted: {filename}")
-        
+        await file_manager.delete_file(filename, create_backup=create_backup)
+
         # Remove from configuration.yaml if requested
         dashboard_removed = False
         if remove_from_config:
@@ -493,16 +458,6 @@ async def delete_dashboard(filename: str, remove_from_config: bool = True, creat
                     logger.info(f"Dashboard removed from configuration.yaml")
             except Exception as remove_error:
                 logger.warning(f"Failed to remove dashboard from config: {remove_error}")
-        
-        # Commit changes
-        if create_backup:
-            commit_msg = f"Deleted dashboard: {filename}"
-            if dashboard_removed:
-                commit_msg += " (removed from config)"
-            await git_manager.commit_changes(
-                commit_msg,
-                skip_if_processing=False,
-            )
         
         # Reload core config if config was modified (safer than full restart)
         if dashboard_removed:

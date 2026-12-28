@@ -2,6 +2,7 @@
 Authentication and authorization utilities
 """
 import os
+import secrets
 import logging
 from fastapi import HTTPException, Security
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -41,20 +42,19 @@ async def verify_token(credentials: HTTPAuthorizationCredentials = Security(secu
     - Validates against DEV_TOKEN environment variable
     """
     token = credentials.credentials
-    token_preview = f"{token[:20]}..." if len(token) > 20 else token
     
     if SUPERVISOR_TOKEN or HA_TOKEN:
         # Supervisor or Standalone mode: Check against API_KEY
-        if token != API_KEY:
-            logger.warning(f"❌ Invalid API key: {token_preview}")
+        if not API_KEY or not secrets.compare_digest(token.encode(), API_KEY.encode()):
+            logger.warning("Invalid API key")
             raise HTTPException(status_code=401, detail="Invalid API key")
         
-        logger.debug(f"✅ API key validated: {token_preview}")
+        logger.debug("API key validated")
         return token
     else:
         # Development mode: Check against DEV_TOKEN
         logger.debug(f"Development mode: Checking token against DEV_TOKEN")
-        if not DEV_TOKEN or token != DEV_TOKEN:
+        if not DEV_TOKEN or not secrets.compare_digest(token.encode(), DEV_TOKEN.encode()):
             logger.warning(f"❌ Token mismatch in development mode")
             raise HTTPException(status_code=401, detail="Invalid authentication token")
         logger.info(f"✅ Token validated in development mode")

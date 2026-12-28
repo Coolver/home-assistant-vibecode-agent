@@ -18,13 +18,19 @@ def _parse_json_string(value: Any) -> Any:
 
 class FileContent(BaseModel):
     """File content model"""
+    expected_revision: Optional[str] = Field(None, pattern=r"^(missing|[0-9a-f]{64})$")
     path: str = Field(..., description="Relative path from /config")
     content: str = Field(..., description="File content")
     create_backup: bool = Field(True, description="Create backup before writing")
     commit_message: Optional[str] = Field(None, description="Custom commit message for Git backup (e.g., 'Fix automation: add motion sensor trigger')")
 
+class ConditionalFileContent(FileContent):
+    expected_revision: str = Field(..., pattern=r"^(missing|[0-9a-f]{64})$")
+
+
 class FileAppend(BaseModel):
     """File append model"""
+    expected_revision: Optional[str] = Field(None, pattern=r"^(missing|[0-9a-f]{64})$")
     path: str
     content: str
     commit_message: Optional[str] = Field(None, description="Custom commit message for Git backup (e.g., 'Add new automation to automations.yaml')")

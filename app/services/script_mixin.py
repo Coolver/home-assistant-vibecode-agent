@@ -1,5 +1,6 @@
 """Script CRUD operations mixin for HomeAssistantClient"""
 import logging
+from app.services.file_manager import revision
 from typing import Dict, List
 
 logger = logging.getLogger('ha_cursor_agent')
@@ -454,7 +455,7 @@ class ScriptMixin:
                 if script_id in scripts:
                     del scripts[script_id]
                 new_content = yaml.dump(scripts, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
                 
             elif location['location'] == 'packages':
                 # Delete from packages/*.yaml
@@ -463,7 +464,7 @@ class ScriptMixin:
                 if 'script' in data and script_id in data['script']:
                     del data['script'][script_id]
                 new_content = yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
                 
             elif location['location'] == 'storage':
                 # Delete from .storage/script.storage (JSON)
@@ -473,7 +474,7 @@ class ScriptMixin:
                     if script_id in storage_data['data']['scripts']:
                         del storage_data['data']['scripts'][script_id]
                 new_content = json.dumps(storage_data, indent=2, ensure_ascii=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
 
             elif location['location'] == 'scripts_dir':
                 # Delete from scripts/*.yaml (named dict format)
@@ -482,7 +483,7 @@ class ScriptMixin:
                 if script_id in data:
                     del data[script_id]
                 new_content = yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False)
-                await file_manager.write_file(file_path, new_content, create_backup=True)
+                await file_manager.write_file(file_path, new_content, create_backup=True, expected_revision=revision(content))
 
             # Remove from Entity Registry
             # Use actual entity_id from location if found, otherwise construct from script_id

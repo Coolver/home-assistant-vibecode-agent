@@ -60,6 +60,22 @@ class GitManager:
         # Always initialize shadow repo (Git is always enabled)
         self._init_repo()
     
+    @staticmethod
+    def _ensure_identity(repo, source=None):
+        """Keep the shadow repository independent of the container's Git config."""
+        defaults = {"name": "HA Vibecode Agent", "email": "agent@homeassistant.local"}
+        with repo.config_reader(config_level="repository") as current:
+            missing = [key for key in defaults if not current.get_value("user", key, "")]
+        if not missing:
+            return
+        if source is not None:
+            with source.config_reader(config_level="repository") as previous:
+                for key in missing:
+                    defaults[key] = previous.get_value("user", key, "") or defaults[key]
+        with repo.config_writer(config_level="repository") as config:
+            for key in missing:
+                config.set_value("user", key, defaults[key])
+
     def _init_repo(self):
         """Initialize shadow Git repository used by the agent.
         
@@ -78,9 +94,8 @@ class GitManager:
             else:
                 # Initialize new shadow repository
                 self.repo = git.Repo.init(self.shadow_root)
-                self.repo.config_writer().set_value("user", "name", "HA Vibecode Agent").release()
-                self.repo.config_writer().set_value("user", "email", "agent@homeassistant.local").release()
                 logger.info(f"Git shadow repository initialized in {self.shadow_root}")
+            self._ensure_identity(self.repo)
         except Exception as e:
             logger.error(f"Failed to initialize Git: {e}")
     
@@ -296,7 +311,7 @@ secrets.yaml
         filename = parts[-1]
 
         # Secrets / keys
-        if filename in ('secrets.yaml', '.secrets.yaml'):
+        if filename.startswith(('.ha_cursor_agent_key', '.ha-write-')) or filename in ('secrets.yaml', '.secrets.yaml'):
             return False
         if fnmatch.fnmatch(filename, '*.pem') or fnmatch.fnmatch(filename, '*.key') or fnmatch.fnmatch(filename, '*.crt'):
             return False
@@ -374,11 +389,9 @@ secrets.yaml
                 src = source_root / rel_path_norm
                 dst = shadow_root / rel_path_norm
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    shutil.copy2(src, dst)
-                    included_paths.add(rel_path_norm.replace(os.sep, '/'))
-                except Exception as e:
-                    logger.warning(f"Failed to copy {src} to shadow repo: {e}")
+                # A failed copy must not be mistaken for a deletion in the next pass.
+                shutil.copy2(src, dst)
+                included_paths.add(rel_path_norm.replace(os.sep, '/'))
 
         # Remove files from shadow_root that are no longer present in /config
         # BUT preserve export/ directory (created by agent, not synced from /config)
@@ -422,15 +435,17 @@ secrets.yaml
 
         def _copy_single(rel_path: str):
             rel_path_norm = os.path.normpath(rel_path)
+            if not self._should_include_path(rel_path_norm, is_dir=False):
+                return
             src = source_root / rel_path_norm
             dst = target_root / rel_path_norm
             if not src.exists():
                 return
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                shutil.copy2(src, dst)
-            except Exception as e:
-                logger.warning(f"Failed to restore {rel_path_norm} to /config: {e}")
+            from app.services.file_manager import restore_file
+            if (src.resolve() != source_root.resolve() / rel_path_norm or
+                    dst.resolve() != target_root.resolve() / rel_path_norm):
+                raise ValueError("Refusing to restore through a symbolic link")
+            restore_file(src, dst)
 
         if only_paths:
             for p in only_paths:
@@ -515,36 +530,85 @@ secrets.yaml
         async with self._git_lock:
             return await self._commit_changes_locked(message, force)
 
-    async def _commit_changes_locked(self, message: str = None, force: bool = False) -> Optional[str]:
+    async def _worker(self, func, *args):
+        """Do not release the repository lock while a cancelled worker is still running."""
+        task = asyncio.create_task(asyncio.to_thread(func, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
+    async def save_export(self, directory, documents, message):
+        async with self._git_lock:
+            await self._worker(self._save_export, directory, documents, message)
+
+    def _save_export(self, directory, documents, message):
+        from app.services.file_manager import _identity, _replace
+
+        if directory.resolve().parent != self.shadow_root.resolve() / "export":
+            raise ValueError("Invalid export directory")
+        for path in documents:
+            if path.parent != directory or path.is_symlink():
+                raise ValueError("Invalid export filename")
+        for path, content in documents.items():
+            _replace(path, content, _identity(path))
+        rel = directory.relative_to(self.shadow_root).as_posix()
+        if not self.repo.head.is_valid():
+            self._commit_snapshot(message, None)
+        elif self.repo.git.status("--porcelain", "--", rel):
+            self.repo.git.add("-A", "--", rel)
+            self.repo.git.commit("--only", "-m", message, "--", rel)
+
+    def _commit_snapshot(self, message, relative_path):
+        """Run blocking Git work in one worker. First commit always establishes a full baseline."""
+        if relative_path is None or not self.repo.head.is_valid():
+            self._sync_config_to_shadow()
+            if not self.repo.is_dirty(untracked_files=True):
+                return None
+            self._add_config_files_only()
+            return self.repo.index.commit(message).hexsha[:8]
+
+        source = self.config_path / relative_path
+        shadow = self.shadow_root / relative_path
+        if shadow.resolve() != self.shadow_root.resolve() / relative_path:
+            raise ValueError("Refusing to follow a shadow repository symlink")
+        if source.exists():
+            shadow.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, shadow)
+        else:
+            shadow.unlink(missing_ok=True)
+
+        # A pending-changes query may have populated unrelated worktree paths.
+        # Only commit this exact path, including filenames containing glob characters.
+        with self.repo.git.custom_environment(GIT_LITERAL_PATHSPECS="1"):
+            if not self.repo.git.status("--porcelain", "--", relative_path):
+                return None
+            self.repo.git.add("-A", "--", relative_path)
+            self.repo.git.commit("--only", "-m", message, "--", relative_path)
+        return self.repo.head.commit.hexsha[:8]
+
+    async def commit_file_locked(self, path: Path, message: str):
+        """Caller holds the Git lock across backup, replacement and final commit."""
+        rel = path.relative_to(self.config_path.resolve()).as_posix()
+        if not self._should_include_path(rel, is_dir=False):
+            return None
+        if any(not self._should_include_path(parent.as_posix(), is_dir=True)
+               for parent in Path(rel).parents if parent != Path(".")):
+            return None
+        return await self._commit_changes_locked(message, relative_path=rel)
+
+    async def _commit_changes_locked(self, message=None, force=False, relative_path=None):
         """Internal commit logic, must be called under _git_lock."""
         try:
-            # First, synchronize filtered files from /config into the shadow repo
-            await asyncio.to_thread(self._sync_config_to_shadow)
-
-            # Check if there are changes (only for tracked files and config files)
-            if not self.repo.is_dirty(untracked_files=True):
-                logger.debug("No changes to commit")
-                return None
-            
-            # If auto-commit is disabled and this is not a forced commit, only sync but don't commit
             if not self.git_versioning_auto and not force:
-                logger.debug("Auto-commit disabled, changes synced to shadow repo but not committed")
                 return None
-            
-            # Add only configuration files, not all files
-            # This respects .gitignore and only adds config files
-            self._add_config_files_only()
-            
-            # Create commit message
-            if not message:
-                message = f"Auto-commit by HA Vibecode Agent at {datetime.now().isoformat()}"
-            
-            # Commit
-            commit = self.repo.index.commit(message)
-            commit_hash = commit.hexsha[:8]
-            
+            message = message or f"Auto-commit by HA Vibecode Agent at {datetime.now().isoformat()}"
+            commit_hash = await self._worker(self._commit_snapshot, message, relative_path)
+            if not commit_hash:
+                return None
             logger.info(f"Committed changes: {commit_hash} - {message}")
-            
+
             # Cleanup old commits if needed
             # When we reach max_backups (50), we keep only 30 commits and continue
             # Count commits in current branch only (not all commits in repo)
@@ -556,7 +620,7 @@ secrets.yaml
                 # Use --first-parent to follow only the main branch (not merge commits)
                 # Note: --first-parent already excludes reflog-only commits, so no need for gc before counting
                 # git gc is expensive (takes ~4 minutes) and not needed here
-                rev_list_output = self.repo.git.rev_list('--count', '--first-parent', 'HEAD')
+                rev_list_output = await self._worker(self.repo.git.rev_list, "--count", "--first-parent", "HEAD")
                 commit_count = int(rev_list_output.strip())
                 logger.info(f"Commit count via rev-list --first-parent HEAD ({current_branch}): {commit_count}")
             except Exception as e:
@@ -595,7 +659,7 @@ secrets.yaml
             return commit_hash
         except Exception as e:
             logger.error(f"Failed to commit changes: {e}")
-            return None
+            raise
     
     async def create_checkpoint(self, user_request: str) -> Dict:
         """Create checkpoint with tag at the start of user request processing"""
@@ -766,7 +830,8 @@ secrets.yaml
                     # Ensure all current changes are committed before cleanup
                     # force=True to always commit before cleanup, regardless of auto mode
                     if self.repo.is_dirty(untracked_files=True):
-                        await self.commit_changes("Pre-cleanup commit: save current state", force=True)
+                        logger.warning("Deferring cleanup while unrelated changes are pending")
+                        return
                     
                     # Use git filter-repo to keep only last N commits
                     # This is the cleanest and most reliable method
@@ -873,6 +938,8 @@ secrets.yaml
                 
                 # Verify the clone has correct number of commits
                 cloned_repo = git.Repo(clone_path)
+                # A clone omits local user settings. Repair it before swapping .git.
+                self._ensure_identity(cloned_repo, source=self.repo)
                 cloned_commits = len(list(cloned_repo.iter_commits(max_count=commits_to_keep_count + 10)))
                 
                 if cloned_commits > commits_to_keep_count:
@@ -1183,10 +1250,9 @@ secrets.yaml
         
         try:
             # Sync current state from /config to shadow repo
-            await asyncio.to_thread(self._sync_config_to_shadow)
-            
-            # Get status of changes
-            status_output = self.repo.git.status('--porcelain')
+            async with self._git_lock:
+                await self._worker(self._sync_config_to_shadow)
+                status_output = self.repo.git.status('--porcelain')
             
             files_modified = []
             files_added = []
@@ -1319,14 +1385,10 @@ secrets.yaml
         
         try:
             # Commit current state before rollback (force=True to always commit before rollback)
-            await self.commit_changes(f"Before rollback to {commit_hash}", force=True)
-            
-            # Reset shadow repo worktree to the specified commit
-            self.repo.git.reset('--hard', commit_hash)
-            
-            # Sync full state from shadow repo back into /config, removing
-            # files that are no longer present in the selected commit.
-            await asyncio.to_thread(self._sync_shadow_to_config, None, True)
+            async with self._git_lock:
+                await self._commit_changes_locked(f"Before rollback to {commit_hash}", force=True)
+                self.repo.git.reset('--hard', commit_hash)
+                await self._worker(self._sync_shadow_to_config, None, True)
             
             logger.info(f"Rolled back to commit: {commit_hash}")
             
@@ -1381,6 +1443,10 @@ secrets.yaml
             return ""
     
     async def restore_files_from_commit(self, commit_hash: str = None, file_patterns: List[str] = None) -> Dict:
+        async with self._git_lock:
+            return await self._worker(self._restore_files, commit_hash, file_patterns)
+
+    def _restore_files(self, commit_hash, file_patterns):
         """Restore files from a specific commit using subprocess (bypasses GitPython issues)
         
         Args:
@@ -1476,11 +1542,8 @@ secrets.yaml
                 logger.info(f"Restored {len(restored_files)} files in shadow repo from commit {commit_hash}")
             
             # Sync restored files from shadow repo back into /config
-            await asyncio.to_thread(
-                self._sync_shadow_to_config,
-                restored_files if file_patterns else None,
-                False
-            )
+            if not file_patterns or restored_files:
+                self._sync_shadow_to_config(restored_files if file_patterns else None, False)
             
             return {
                 "success": True,
